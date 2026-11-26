@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 
 
 class UsageSink:
@@ -12,6 +13,7 @@ class UsageSink:
         self.db.execute("""CREATE TABLE IF NOT EXISTS usage (event_id TEXT PRIMARY KEY, msisdn TEXT, kind TEXT,
                            units INTEGER)""")
         self.attempted = 0  # every write call, including repeats
+        self.last_write = None
 
     def write(self, rows: list[dict], idempotent: bool = True) -> int:
         sql = ("INSERT INTO usage VALUES (:event_id, :msisdn, :kind, :units) ON CONFLICT(event_id) DO NOTHING"
@@ -23,6 +25,7 @@ class UsageSink:
             self.attempted += len(rows)
             cur = self.db.executemany(sql, rows)
             self.db.commit()
+            self.last_write = time.perf_counter()
             return cur.rowcount
 
     def count(self, table: str = "usage") -> tuple[int, int]:

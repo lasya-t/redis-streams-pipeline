@@ -39,7 +39,7 @@ def scenario(n: int = 50_000, workers: int = 3, crash: str | None = "after_write
         th.start()
     for th in threads:
         th.join()
-    elapsed = time.perf_counter() - t
+    elapsed = (sink.last_write or time.perf_counter()) - t  # up to the last write, not the idle shutdown wait
     table = "usage" if idempotent else "usage_append"
     rows, distinct = sink.count(table)
     poison = sum(1 for e in events if e["units"] == "n/a")
