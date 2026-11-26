@@ -32,7 +32,9 @@ class Worker:
     batch: int = 100
     max_deliveries: int = 3
     min_idle_ms: int = 300           # how long a message sits unacked before another worker may take it
-    crash_after_writes: int | None = None  # simulate dying after writing but before acking
+    crash_after_reads: int | None = None   # simulate dying once this many messages have been read
+    crash_point: str = "after_write"        # "before_write": lost from memory; "after_write": written, not acked
+    recover: bool = True                   # use XAUTOCLAIM to take over other workers' unacked messages
     idempotent: bool = True
     stats: dict = field(default_factory=lambda: {"read": 0, "written": 0, "acked": 0, "claimed": 0,
                                                   "failed": 0, "dead_lettered": 0})
@@ -57,11 +59,14 @@ class Worker:
                     ack.append(msg_id)
                     self.stats["dead_lettered"] += 1
                 # otherwise leave it pending: it will be claimed and retried after min_idle_ms
+        crashing = self.crash_after_reads is not None and self.stats["read"] >= self.crash_after_reads
+        if crashing and self.crash_point == "before_write":
+            return False  # read, never written, never acked: only redelivery can save these
         if good:
             self.sink.write(good, idempotent=self.idempotent)
             self.stats["written"] += len(good)
-        if self.crash_after_writes is not None and self.stats["written"] >= self.crash_after_writes:
-            return False  # wrote to the sink, died before XACK: these will be delivered again
+        if crashing:
+            return False  # written to the sink, died before XACK: these will be delivered again
         if ack:
             self.r.xack(STREAM, GROUP, *ack)
             self.stats["acked"] += len(ack)
@@ -69,8 +74,10 @@ class Worker:
 
     def step(self) -> tuple[bool, int]:
         # 1) take over messages another worker read but never acked (crashed, or a failed retry)
-        _, claimed, _ = self.r.xautoclaim(STREAM, GROUP, self.name, min_idle_time=self.min_idle_ms,
-                                          start_id="0-0", count=self.batch)
+        claimed = []
+        if self.recover:
+            _, claimed, _ = self.r.xautoclaim(STREAM, GROUP, self.name, min_idle_time=self.min_idle_ms,
+                                              start_id="0-0", count=self.batch)
         if claimed:
             self.stats["claimed"] += len(claimed)
             return self.handle(claimed), len(claimed)
@@ -90,5 +97,6 @@ class Worker:
                 idle_since = None
             else:
                 idle_since = idle_since or time.monotonic()
-                if time.monotonic() - idle_since > stop_when_idle_s and not self.r.xpending(STREAM, GROUP)["pending"]:
+                waited = time.monotonic() - idle_since
+                if waited > stop_when_idle_s and (not self.recover or not self.r.xpending(STREAM, GROUP)["pending"]):
                     return self.stats

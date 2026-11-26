@@ -22,16 +22,17 @@ def reset(r) -> None:
     r.delete(STREAM, DLQ)
 
 
-def scenario(n: int = 50_000, workers: int = 3, crash: bool = True, poison_every: int = 2_500,
-             idempotent: bool = True, batch: int = 100) -> dict:
+def scenario(n: int = 50_000, workers: int = 3, crash: str | None = "after_write", poison_every: int = 2_500,
+             idempotent: bool = True, batch: int = 100, recover: bool = True) -> dict:
     r = client()
     reset(r)
     events = make_events(n, poison_every=poison_every)
     produce(r, events)
     ensure_group(r)
     sink = UsageSink()
-    crew = [Worker(f"w{i}", client(), sink, batch=batch, idempotent=idempotent,
-                   crash_after_writes=n // 10 if crash and i == 0 else None) for i in range(workers)]
+    crew = [Worker(f"w{i}", client(), sink, batch=batch, idempotent=idempotent, recover=recover,
+                   crash_point=crash or "after_write",
+                   crash_after_reads=n // 10 if crash and i == 0 else None) for i in range(workers)]
     t = time.perf_counter()
     threads = [threading.Thread(target=w.run) for w in crew]
     for th in threads:
@@ -44,7 +45,8 @@ def scenario(n: int = 50_000, workers: int = 3, crash: bool = True, poison_every
     poison = sum(1 for e in events if e["units"] == "n/a")
     group = [g for g in r.xinfo_groups(STREAM) if g["name"].decode() == GROUP][0]
     return {
-        "events": n, "poison": poison, "workers": workers, "crashed_worker": crash, "idempotent_sink": idempotent,
+        "events": n, "poison": poison, "workers": workers, "crash": crash, "recover": recover,
+        "idempotent_sink": idempotent, "batch": batch,
         "rows_in_sink": rows, "distinct_events_in_sink": distinct, "duplicates": rows - distinct,
         "missing": (n - poison) - distinct, "dead_lettered": r.xlen(DLQ),
         "pending_left": r.xpending(STREAM, GROUP)["pending"], "lag": group.get("lag"),
