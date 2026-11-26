@@ -55,3 +55,22 @@ def scenario(n: int = 50_000, workers: int = 3, crash: str | None = "after_write
         "per_worker": {w.name: {k: v for k, v in w.stats.items() if k in ("read", "written", "claimed", "crashed")}
                        for w in crew},
     }
+
+
+def trim_trap(maxlen: int = 1_000) -> dict:
+    """MAXLEN trims by length, not by whether messages were acknowledged.
+
+    A worker reads 100 messages and dies before writing them. The producer keeps going with MAXLEN, so those
+    unacked messages are trimmed away. XAUTOCLAIM then reports their IDs as deleted: the events are gone.
+    """
+    r = client()
+    reset(r)
+    produce(r, make_events(maxlen), maxlen=maxlen)
+    ensure_group(r)
+    sink = UsageSink()
+    Worker("doomed", client(), sink, crash_after_reads=100, crash_point="before_write").step()
+    produce(r, make_events(5 * maxlen, seed=2), maxlen=maxlen)  # traffic continues
+    time.sleep(0.4)
+    _, claimed, deleted = r.xautoclaim(STREAM, GROUP, "rescuer", min_idle_time=300, start_id="0-0", count=1000)
+    return {"stream_length": r.xlen(STREAM), "pending_before_claim": 100, "claimed_ok": len(claimed),
+            "reported_deleted": len(deleted)}
